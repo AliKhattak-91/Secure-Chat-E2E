@@ -61,3 +61,7 @@ The encryption already works over any network, because the server is untrusted b
 - **Authentication and abuse protection:** accounts and passwords or tokens, name reservation, rate limiting and size limits.
 - **Offline delivery:** the server stores ciphertext until the recipient connects.
 - **Forward secrecy:** per-session ephemeral keys or the Double Ratchet.
+
+## Credits
+
+Emoji graphics in `emoji/` are from [Twemoji](https://github.com/jdecked/twemoji), licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).

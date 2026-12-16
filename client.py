@@ -17,10 +17,12 @@ A sticker is a text message with a hidden marker in front of it. The marker
 is inside the encrypted part, so the server cannot tell a sticker from text.
 """
 
+import os
 import queue
 import threading
 import tkinter as tk
 from datetime import datetime
+from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
 import socketio
@@ -61,6 +63,59 @@ STICKERS = [
     ("🚀", "Ship it!"), ("🙏", "Thank you"), ("😱", "Whaaat"), ("👋", "Bye!"),
 ]
 STICKER_MARK = "\x1fSTICKER:"   # invisible control character + tag
+
+
+# Colour emoji pictures (Twemoji, CC-BY 4.0), because Tkinter on Windows can
+# only draw emoji characters in one flat colour.
+EMOJI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "emoji")
+_emoji_cache = {}
+
+
+def emoji_file(emo):
+    name = "-".join(f"{ord(c):x}" for c in emo if ord(c) != 0xFE0F)
+    path = os.path.join(EMOJI_DIR, name + ".png")
+    return path if os.path.exists(path) else None
+
+
+def emoji_image(emo, size):
+    """Colour picture of an emoji. size: 24, 36 or 72 pixels. None if missing."""
+    key = (emo, size)
+    if key not in _emoji_cache:
+        path = emoji_file(emo)
+        if path is None:
+            _emoji_cache[key] = None
+        else:
+            img = tk.PhotoImage(file=path)          # pictures are 72x72
+            if size != 72:
+                img = img.subsample(72 // size)
+            _emoji_cache[key] = img
+    return _emoji_cache[key]
+
+
+def split_emojis(text):
+    """Split text into ("text", str) and ("emoji", str) pieces.
+    Text pieces are single words with their trailing space."""
+    pieces, word = [], ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if emoji_file(ch):
+            if word:
+                pieces.append(("text", word))
+                word = ""
+            pieces.append(("emoji", ch))
+            i += 1
+            if i < len(text) and text[i] == "\ufe0f":   # skip variation selector
+                i += 1
+            continue
+        word += ch
+        if ch == " ":
+            pieces.append(("text", word))
+            word = ""
+        i += 1
+    if word:
+        pieces.append(("text", word))
+    return pieces
 
 
 def make_sticker(emoji, caption):
@@ -127,6 +182,11 @@ class ChatApp:
         return btn
 
     def _icon_button(self, parent, text, command):
+        pic = emoji_image(text, 24)
+        if pic is not None:
+            return tk.Button(parent, image=pic, command=command, bg=PANEL_2,
+                             activebackground=BORDER, relief="flat", cursor="hand2",
+                             padx=10, borderwidth=0, highlightthickness=0)
         return tk.Button(parent, text=text, command=command, bg=PANEL_2, fg=TEXT,
                          activebackground=BORDER, activeforeground=TEXT, relief="flat",
                          font=(FONT, 14), cursor="hand2", padx=10, borderwidth=0,
@@ -299,6 +359,7 @@ class ChatApp:
                            lambda e: self.chat.yview_scroll(int(-e.delta / 120), "units"))
         self.root.bind_all("<Button-4>", lambda e: self.chat.yview_scroll(-2, "units"))
         self.root.bind_all("<Button-5>", lambda e: self.chat.yview_scroll(2, "units"))
+        self.msg_font = tkfont.Font(family=FONT, size=11)
         self._setup_tags()
         self._show_placeholder()
 
@@ -338,9 +399,21 @@ class ChatApp:
         for b in self.bubbles:
             if isinstance(b, tk.Label):
                 b.config(wraplength=w)
+            elif hasattr(b, "rich_text"):
+                self._layout_rich(b, w)
 
     def _bubble(self, text, mine):
-        """A rounded-looking message bubble: a Label embedded in the Text widget."""
+        """A message bubble embedded in the Text widget. Bubbles that contain
+        emojis are laid out word by word so emojis can be colour pictures."""
+        if any(kind == "emoji" for kind, _ in split_emojis(text)):
+            box = tk.Frame(self.chat, bg=ACCENT if mine else THEM, padx=12, pady=7)
+            box.rich_text, box.mine, box.laid_out_width = text, mine, None
+            self._layout_rich(box, self._bubble_width())
+            self.bubbles.append(box)
+            self.chat.window_create("end", window=box)
+            self.chat.insert("end", "\n", "right" if mine else "left")
+            self.chat.tag_add("right" if mine else "left", "end-3c", "end-1c")
+            return
         lbl = tk.Label(self.chat, text=text, bg=ACCENT if mine else THEM,
                        fg="white" if mine else TEXT, font=(FONT, 11),
                        padx=12, pady=7, justify="left", wraplength=self._bubble_width())
@@ -350,6 +423,30 @@ class ChatApp:
         # the window itself also needs the alignment tag
         self.chat.tag_add("right" if mine else "left", "end-3c", "end-1c")
 
+    def _layout_rich(self, box, width):
+        """Flow words and emoji pictures into lines no wider than `width`."""
+        if box.laid_out_width == width:
+            return
+        box.laid_out_width = width
+        for w in box.winfo_children():
+            w.destroy()
+        bg = box.cget("bg")
+        fg = "white" if box.mine else TEXT
+        line, x = None, 0
+        for kind, value in split_emojis(box.rich_text):
+            w = 26 if kind == "emoji" else self.msg_font.measure(value)
+            if line is None or (x + w > width and x > 0):
+                line = tk.Frame(box, bg=bg)
+                line.pack(anchor="w")
+                x = 0
+            if kind == "emoji":
+                tk.Label(line, image=emoji_image(value, 24), bg=bg, borderwidth=0,
+                         padx=1, pady=0).pack(side="left")
+            else:
+                tk.Label(line, text=value, bg=bg, fg=fg, font=(FONT, 11),
+                         borderwidth=0, padx=0, pady=0).pack(side="left")
+            x += w
+
     def _bubble_or_sticker(self, text, mine):
         sticker = parse_sticker(text)
         if sticker is None:
@@ -357,7 +454,11 @@ class ChatApp:
             return
         emoji, caption = sticker
         box = tk.Frame(self.chat, bg=BG)
-        tk.Label(box, text=emoji, bg=BG, fg=TEXT, font=(FONT, 48)).pack()
+        pic = emoji_image(emoji, 72)
+        if pic is not None:
+            tk.Label(box, image=pic, bg=BG).pack(pady=(2, 4))
+        else:
+            tk.Label(box, text=emoji, bg=BG, fg=TEXT, font=(FONT, 48)).pack()
         tk.Label(box, text=caption, bg=PANEL_2, fg=TEXT, font=(FONT, 10, "bold"),
                  padx=10, pady=3).pack()
         self.bubbles.append(box)
@@ -449,10 +550,12 @@ class ChatApp:
     def _toggle_emoji_picker(self):
         def build(panel):
             for i, emo in enumerate(EMOJIS):
-                tk.Button(panel, text=emo, font=(FONT, 15), bg=PANEL, fg=TEXT,
-                          activebackground=PANEL_2, relief="flat", borderwidth=0,
-                          highlightthickness=0, cursor="hand2", width=2,
-                          command=lambda e=emo: self._insert_emoji(e)
+                pic = emoji_image(emo, 24)
+                look = {"image": pic} if pic else {"text": emo, "font": (FONT, 15), "width": 2}
+                tk.Button(panel, bg=PANEL, fg=TEXT, activebackground=PANEL_2,
+                          relief="flat", borderwidth=0, highlightthickness=0,
+                          cursor="hand2", padx=6, pady=6,
+                          command=lambda e=emo: self._insert_emoji(e), **look
                           ).grid(row=i // 10, column=i % 10, padx=1, pady=1)
         self._open_picker("emoji", build)
 
@@ -466,10 +569,13 @@ class ChatApp:
                      font=(FONT, 8, "bold")).grid(row=0, column=0, columnspan=4,
                                                   sticky="w", pady=(0, 6))
             for i, (emo, cap) in enumerate(STICKERS):
-                cell = tk.Button(panel, text=f"{emo}\n{cap}", font=(FONT, 11),
+                pic = emoji_image(emo, 36)
+                look = ({"image": pic, "text": cap, "compound": "top", "width": 100, "height": 70}
+                        if pic else {"text": f"{emo}\n{cap}", "width": 11, "height": 3})
+                cell = tk.Button(panel, font=(FONT, 10),
                                  bg=PANEL_2, fg=TEXT, activebackground=BORDER,
                                  relief="flat", borderwidth=0, highlightthickness=0,
-                                 cursor="hand2", width=11, height=3,
+                                 cursor="hand2", **look,
                                  command=lambda e=emo, c=cap: self._send_sticker(e, c))
                 cell.grid(row=1 + i // 4, column=i % 4, padx=3, pady=3)
         self._open_picker("sticker", build)
