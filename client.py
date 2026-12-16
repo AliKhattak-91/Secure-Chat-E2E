@@ -8,6 +8,9 @@ and a username, then pick a person from the list and chat.
 Flow for every message:
   type text -> derive shared key (X25519 + HKDF) -> AES-GCM encrypt
   -> send ciphertext to server -> server forwards -> receiver decrypts
+
+Group chat: the message is encrypted once per member, each copy with the
+key shared with that member, and sent as separate ciphertexts.
 """
 
 import queue
@@ -18,6 +21,9 @@ from tkinter import messagebox, ttk
 import socketio
 
 import crypto_utils as cu
+
+GROUP = "#group"          # special conversation id for the group chat
+GROUP_LABEL = "👥 Group (everyone online)"
 
 
 class ChatApp:
@@ -161,6 +167,9 @@ class ChatApp:
         text = self.msg_var.get().strip()
         if not text or not self.peer:
             return
+        if self.peer == GROUP:
+            self._send_group(text)
+            return
         key = self._key_for(self.peer)
         if key is None:
             messagebox.showwarning("Offline", f"{self.peer} is not online.")
@@ -171,7 +180,24 @@ class ChatApp:
         self._add(self.peer, "cipher", f"   sent ciphertext: {box['ciphertext']}")
         self.msg_var.set("")
 
+    def _send_group(self, text):
+        members = [n for n in self.directory if n != self.username]
+        if not members:
+            messagebox.showinfo("Group", "Nobody else is online yet.")
+            return
+        self._add(GROUP, "me", f"You: {text}")
+        # Client-side fan-out: one separately encrypted copy per member.
+        for member in sorted(members):
+            key = self._key_for(member)
+            box = cu.encrypt_message(key, text, self.username, member, group=True)
+            self.sio.emit("message", {"to": member, "group": True, **box})
+            self._add(GROUP, "cipher", f"   copy for {member}: {box['ciphertext']}")
+        self.msg_var.set("")
+
     def _receive(self, data):
+        if data.get("group"):
+            self._receive_group(data)
+            return
         sender = data["from"]
         self.history.setdefault(sender, [])
         self._add(sender, "cipher", f"   received ciphertext: {data['ciphertext']}")
@@ -187,6 +213,23 @@ class ChatApp:
             self._add(sender, "error", f"REJECTED message from {sender}: {e}")
         if sender != self.peer:
             self.unread.add(sender)
+            self._refresh_user_list()
+
+    def _receive_group(self, data):
+        sender = data["from"]
+        self._add(GROUP, "cipher", f"   received ciphertext from {sender}: {data['ciphertext']}")
+        key = self._key_for(sender)
+        if key is None:
+            self._add(GROUP, "error", "Cannot decrypt: no public key for sender.")
+            return
+        try:
+            text = cu.decrypt_message(key, data["nonce"], data["ciphertext"],
+                                      sender, self.username, group=True)
+            self._add(GROUP, "them", f"{sender}: {text}")
+        except ValueError as e:
+            self._add(GROUP, "error", f"REJECTED group message from {sender}: {e}")
+        if self.peer != GROUP:
+            self.unread.add(GROUP)
             self._refresh_user_list()
 
     # ------------------------------------------------------------ chat display
@@ -211,10 +254,11 @@ class ChatApp:
             self._write_line(tag, text)
 
     def _refresh_user_list(self):
-        self.user_names = sorted(n for n in self.directory if n != self.username)
+        self.user_names = [GROUP] + sorted(n for n in self.directory if n != self.username)
         self.user_list.delete(0, "end")
         for i, name in enumerate(self.user_names):
-            self.user_list.insert("end", ("● " if name in self.unread else "   ") + name)
+            label = GROUP_LABEL if name == GROUP else name
+            self.user_list.insert("end", ("● " if name in self.unread else "   ") + label)
             if name == self.peer:
                 self.user_list.selection_set(i)
 
@@ -225,9 +269,14 @@ class ChatApp:
         self.peer = self.user_names[sel[0]]
         self.unread.discard(self.peer)
         self._refresh_user_list()
-        self.peer_label.config(text=f"Chat with {self.peer}  (end-to-end encrypted)")
-        self.peer_fp_label.config(
-            text=f"{self.peer}'s fingerprint: {cu.fingerprint(self.directory[self.peer])}")
+        if self.peer == GROUP:
+            self.peer_label.config(text="Group chat  (end-to-end encrypted)")
+            self.peer_fp_label.config(
+                text="Each message is encrypted separately for every member.")
+        else:
+            self.peer_label.config(text=f"Chat with {self.peer}  (end-to-end encrypted)")
+            self.peer_fp_label.config(
+                text=f"{self.peer}'s fingerprint: {cu.fingerprint(self.directory[self.peer])}")
         self._redraw_chat()
         self.msg_entry.focus()
 
@@ -253,7 +302,7 @@ class ChatApp:
                 self.directory = data
                 if hasattr(self, "user_list"):
                     self._refresh_user_list()
-                    if self.peer and self.peer not in self.directory:
+                    if self.peer and self.peer != GROUP and self.peer not in self.directory:
                         self._add(self.peer, "info", f"{self.peer} went offline.")
             elif kind == "message":
                 self._receive(data)

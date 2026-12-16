@@ -64,9 +64,11 @@ def on_message(data):
         return
 
     ciphertext = data.get("ciphertext", "")
-    log(f"RELAY     {sender} -> {recipient}")
-    log(f"          nonce      = {data.get('nonce')}")
-    log(f"          ciphertext = {ciphertext}")
+    group = bool(data.get("group", False))
+    # One log call per message, so lines from parallel messages don't mix.
+    log(f"RELAY     {sender} -> {recipient}" + ("   (group copy)" if group else "")
+        + f"\n           nonce      = {data.get('nonce')}"
+        + f"\n           ciphertext = {ciphertext}")
 
     if TAMPER and ciphertext:
         # Flip one character, as an attacker in the middle might.
@@ -76,7 +78,7 @@ def on_message(data):
 
     socketio.emit(
         "message",
-        {"from": sender, "to": recipient,
+        {"from": sender, "to": recipient, "group": group,
          "nonce": data.get("nonce"), "ciphertext": ciphertext},
         to=users[recipient]["sid"],
     )

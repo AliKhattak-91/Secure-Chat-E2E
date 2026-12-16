@@ -9,6 +9,10 @@ Everything secret happens here, on the user's own device:
   3. HKDF-SHA256 turns that shared secret into a 256-bit AES key.
   4. Messages are encrypted with AES-256-GCM, which gives confidentiality
      AND integrity: if anyone changes even one bit, decryption fails.
+
+Group chats use "client-side fan-out": the sender encrypts the message
+separately for every member with the pairwise key it shares with them.
+The server still learns nothing, and there is no group key to leak.
 """
 
 import base64
@@ -96,20 +100,29 @@ def derive_shared_key(my_private: X25519PrivateKey, their_public_b64: str,
 
 
 # ---------------------------------------------------------------- encryption
-def encrypt_message(key: bytes, plaintext: str, sender: str, recipient: str) -> dict:
-    """AES-256-GCM encrypt. A fresh random 12-byte nonce for every message.
-    sender->recipient is authenticated as associated data (AAD), so the
-    server cannot re-route a message to someone else unnoticed."""
+def _aad(sender: str, recipient: str, group: bool) -> bytes:
+    """Associated data: authenticated but not secret. Binds the message to
+    who sent it, who it is for, and whether it is a group or private message,
+    so the server cannot re-route it or turn a group message into a private one."""
+    aad = f"{sender}->{recipient}"
+    if group:
+        aad += "|group"
+    return aad.encode("utf-8")
+
+
+def encrypt_message(key: bytes, plaintext: str, sender: str, recipient: str,
+                    group: bool = False) -> dict:
+    """AES-256-GCM encrypt. A fresh random 12-byte nonce for every message."""
     nonce = os.urandom(12)
-    aad = f"{sender}->{recipient}".encode("utf-8")
+    aad = _aad(sender, recipient, group)
     ciphertext = AESGCM(key).encrypt(nonce, plaintext.encode("utf-8"), aad)
     return {"nonce": b64e(nonce), "ciphertext": b64e(ciphertext)}
 
 
 def decrypt_message(key: bytes, nonce_b64: str, ciphertext_b64: str,
-                    sender: str, recipient: str) -> str:
+                    sender: str, recipient: str, group: bool = False) -> str:
     """AES-256-GCM decrypt. Raises ValueError if the message was tampered with."""
-    aad = f"{sender}->{recipient}".encode("utf-8")
+    aad = _aad(sender, recipient, group)
     try:
         plaintext = AESGCM(key).decrypt(b64d(nonce_b64), b64d(ciphertext_b64), aad)
     except InvalidTag:
