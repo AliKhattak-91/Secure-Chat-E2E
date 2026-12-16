@@ -11,6 +11,10 @@ Flow for every message:
 
 Group chat: the message is encrypted once per member, each copy with the
 key shared with that member, and sent as separate ciphertexts.
+
+Emojis are ordinary Unicode text, so they are encrypted like any message.
+A sticker is a text message with a hidden marker in front of it. The marker
+is inside the encrypted part, so the server cannot tell a sticker from text.
 """
 
 import queue
@@ -44,6 +48,31 @@ MONO = "Consolas"
 
 # A few colours for sender names in the group chat
 NAME_COLOURS = ["#ffb86c", "#8be9fd", "#50fa7b", "#ff79c6", "#bd93f9", "#f1fa8c"]
+
+
+EMOJIS = ("😀 😃 😄 😁 😆 😅 😂 🤣 😊 😇 🙂 😉 😍 🥰 😘 😎 🤓 🤔 🤨 😐 "
+          "😴 😢 😭 😡 🤯 😱 🥳 🤗 🙄 😬 👍 👎 👏 🙌 🙏 💪 👋 🤝 ✌ 👀 "
+          "❤ 💔 🔥 ✨ 🎉 💯 ✅ ❌ ⚠ 🔒 🔑 🛡 💻 📱 ☕ 🍕 🚀 ⭐ 🌙 😺").split()
+
+# (emoji, caption) - sent as one big sticker
+STICKERS = [
+    ("👍", "Got it!"), ("😂", "LOL"), ("🎉", "Let's go!"), ("❤", "Love it"),
+    ("🔒", "Encrypted!"), ("🤔", "Hmm..."), ("😴", "Sleepy"), ("☕", "Coffee break"),
+    ("🚀", "Ship it!"), ("🙏", "Thank you"), ("😱", "Whaaat"), ("👋", "Bye!"),
+]
+STICKER_MARK = "\x1fSTICKER:"   # invisible control character + tag
+
+
+def make_sticker(emoji, caption):
+    return f"{STICKER_MARK}{emoji}|{caption}"
+
+
+def parse_sticker(text):
+    """Return (emoji, caption) if text is a sticker, else None."""
+    if not text.startswith(STICKER_MARK):
+        return None
+    emoji, _, caption = text[len(STICKER_MARK):].partition("|")
+    return emoji, caption
 
 
 def name_colour(name):
@@ -96,6 +125,12 @@ class ChatApp:
                         relief="flat", font=(FONT, 10, "bold"), cursor="hand2",
                         padx=18, pady=8, borderwidth=0, highlightthickness=0)
         return btn
+
+    def _icon_button(self, parent, text, command):
+        return tk.Button(parent, text=text, command=command, bg=PANEL_2, fg=TEXT,
+                         activebackground=BORDER, activeforeground=TEXT, relief="flat",
+                         font=(FONT, 14), cursor="hand2", padx=10, borderwidth=0,
+                         highlightthickness=0)
 
     def _avatar(self, parent, name, size=36, bg=PANEL):
         c = tk.Canvas(parent, width=size, height=size, bg=bg, highlightthickness=0)
@@ -243,7 +278,10 @@ class ChatApp:
         f, self.msg_entry = self._entry(bar, self.msg_var)
         f.pack(side="left", fill="x", expand=True)
         self.msg_entry.bind("<Return>", lambda e: self._send())
-        self._button(bar, "Send ➤", self._send).pack(side="left", padx=(10, 0), fill="y")
+        self._icon_button(bar, "😊", self._toggle_emoji_picker).pack(side="left", padx=(8, 0), fill="y")
+        self._icon_button(bar, "🧩", self._toggle_sticker_picker).pack(side="left", padx=(6, 0), fill="y")
+        self._button(bar, "Send ➤", self._send).pack(side="left", padx=(8, 0), fill="y")
+        self.picker = None
 
         holder = tk.Frame(conv, bg=BG)
         holder.pack(fill="both", expand=True)
@@ -298,7 +336,8 @@ class ChatApp:
     def _rewrap(self, _event=None):
         w = self._bubble_width()
         for b in self.bubbles:
-            b.config(wraplength=w)
+            if isinstance(b, tk.Label):
+                b.config(wraplength=w)
 
     def _bubble(self, text, mine):
         """A rounded-looking message bubble: a Label embedded in the Text widget."""
@@ -310,6 +349,22 @@ class ChatApp:
         self.chat.insert("end", "\n", "right" if mine else "left")
         # the window itself also needs the alignment tag
         self.chat.tag_add("right" if mine else "left", "end-3c", "end-1c")
+
+    def _bubble_or_sticker(self, text, mine):
+        sticker = parse_sticker(text)
+        if sticker is None:
+            self._bubble(text, mine)
+            return
+        emoji, caption = sticker
+        box = tk.Frame(self.chat, bg=BG)
+        tk.Label(box, text=emoji, bg=BG, fg=TEXT, font=(FONT, 48)).pack()
+        tk.Label(box, text=caption, bg=PANEL_2, fg=TEXT, font=(FONT, 10, "bold"),
+                 padx=10, pady=3).pack()
+        self.bubbles.append(box)
+        side = "right" if mine else "left"
+        self.chat.window_create("end", window=box)
+        self.chat.insert("end", "\n", side)
+        self.chat.tag_add(side, "end-3c", "end-1c")
 
     def _show_placeholder(self):
         self._clear_chat()
@@ -338,26 +393,30 @@ class ChatApp:
 
     def _send(self):
         text = self.msg_var.get().strip()
-        if not text or not self.peer:
-            return
+        if text and self._deliver(text):
+            self.msg_var.set("")
+
+    def _deliver(self, text):
+        """Encrypt and send `text` (a message or a sticker) to the open chat."""
+        if not self.peer:
+            return False
         if self.peer == GROUP:
-            self._send_group(text)
-            return
+            return self._send_group(text)
         key = self._key_for(self.peer)
         if key is None:
             messagebox.showwarning("Offline", f"{self.peer} is not online.")
-            return
+            return False
         box = cu.encrypt_message(key, text, self.username, self.peer)
         self.sio.emit("message", {"to": self.peer, **box})
         self._add(self.peer, "me", text)
         self._add(self.peer, "cipher_me", f"🔒 {box['ciphertext']}")
-        self.msg_var.set("")
+        return True
 
     def _send_group(self, text):
         members = [n for n in self.directory if n != self.username]
         if not members:
             messagebox.showinfo("Group", "Nobody else is online yet.")
-            return
+            return False
         self._add(GROUP, "me", text)
         # Client-side fan-out: one separately encrypted copy per member.
         for member in sorted(members):
@@ -365,7 +424,59 @@ class ChatApp:
             box = cu.encrypt_message(key, text, self.username, member, group=True)
             self.sio.emit("message", {"to": member, "group": True, **box})
             self._add(GROUP, "cipher_me", f"🔒 for {member}: {box['ciphertext']}")
-        self.msg_var.set("")
+        return True
+
+    # ------------------------------------------------------------ emoji & sticker pickers
+    def _close_picker(self):
+        if self.picker is not None:
+            self.picker.destroy()
+            self.picker = None
+
+    def _open_picker(self, kind, build):
+        was_open = self.picker is not None and self.picker.kind == kind
+        self._close_picker()
+        if was_open:
+            return                      # second click on the same button closes it
+        if not self.peer:
+            messagebox.showinfo("No chat", "Select a chat first.")
+            return
+        self.picker = tk.Frame(self.chat.master, bg=PANEL, padx=10, pady=10,
+                               highlightthickness=1, highlightbackground=BORDER)
+        self.picker.kind = kind
+        build(self.picker)
+        self.picker.place(relx=1.0, rely=1.0, x=-12, y=-8, anchor="se")
+
+    def _toggle_emoji_picker(self):
+        def build(panel):
+            for i, emo in enumerate(EMOJIS):
+                tk.Button(panel, text=emo, font=(FONT, 15), bg=PANEL, fg=TEXT,
+                          activebackground=PANEL_2, relief="flat", borderwidth=0,
+                          highlightthickness=0, cursor="hand2", width=2,
+                          command=lambda e=emo: self._insert_emoji(e)
+                          ).grid(row=i // 10, column=i % 10, padx=1, pady=1)
+        self._open_picker("emoji", build)
+
+    def _insert_emoji(self, emo):
+        self.msg_entry.insert("insert", emo)
+        self.msg_entry.focus()
+
+    def _toggle_sticker_picker(self):
+        def build(panel):
+            tk.Label(panel, text="STICKERS  ·  click to send", bg=PANEL, fg=MUTED,
+                     font=(FONT, 8, "bold")).grid(row=0, column=0, columnspan=4,
+                                                  sticky="w", pady=(0, 6))
+            for i, (emo, cap) in enumerate(STICKERS):
+                cell = tk.Button(panel, text=f"{emo}\n{cap}", font=(FONT, 11),
+                                 bg=PANEL_2, fg=TEXT, activebackground=BORDER,
+                                 relief="flat", borderwidth=0, highlightthickness=0,
+                                 cursor="hand2", width=11, height=3,
+                                 command=lambda e=emo, c=cap: self._send_sticker(e, c))
+                cell.grid(row=1 + i // 4, column=i % 4, padx=3, pady=3)
+        self._open_picker("sticker", build)
+
+    def _send_sticker(self, emoji, caption):
+        self._close_picker()
+        self._deliver(make_sticker(emoji, caption))
 
     def _receive(self, data):
         if data.get("group"):
@@ -422,13 +533,13 @@ class ChatApp:
         c.config(state="normal")
         if kind == "me":
             c.insert("end", f"You · {e['time']}\n", "me_meta")
-            self._bubble(e["text"], mine=True)
+            self._bubble_or_sticker(e["text"], mine=True)
         elif kind == "them":
             tag = f"name_{e['sender']}"
             c.tag_config(tag, foreground=name_colour(e["sender"]), font=(FONT, 8, "bold"))
             c.insert("end", f"{e['sender']}", ("them_meta", tag))
             c.insert("end", f" · {e['time']}\n", "them_meta")
-            self._bubble(e["text"], mine=False)
+            self._bubble_or_sticker(e["text"], mine=False)
         else:
             c.insert("end", e["text"] + "\n", kind)
         c.config(state="disabled")
@@ -471,6 +582,7 @@ class ChatApp:
         if not sel:
             return
         self.peer = self.user_names[sel[0]]
+        self._close_picker()
         self.unread.discard(self.peer)
         self._refresh_user_list()
         for w in self.header_avatar.winfo_children():

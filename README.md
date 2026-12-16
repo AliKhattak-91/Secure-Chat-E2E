@@ -13,6 +13,7 @@ The relay server only ever sees ciphertext. Only the sender and the receiver can
 | Integrity | GCM authentication tag. Any change to a message makes decryption fail |
 | Routing protection | `sender->recipient` is authenticated as associated data (AAD) |
 | Group chat | Client-side fan-out: each member gets a separately encrypted copy under their pairwise key. A `group` flag in the AAD stops the server turning a group message into a private one |
+| Emojis and stickers | Sent as ordinary encrypted text. A sticker marker sits inside the ciphertext, so the server can't tell a sticker from a message |
 | Identity check | SHA-256 fingerprint of each public key, compared in person to detect a man-in-the-middle |
 | Server compromise | The server stores only public keys and relays ciphertext, so it has nothing to decrypt with |
 
@@ -39,7 +40,7 @@ python crypto_utils.py        # self-test
 
 1. On the server laptop: `python server.py`, then note the IP address it prints. Allow it through the Windows firewall on **Private networks**.
 2. On each user's laptop (same Wi-Fi): `python client.py`, then enter `<server-ip>:5000` and a username.
-3. Click a user in the list and chat, or pick **👥 Group** to message everyone online.
+3. Click a user in the list and chat, or pick **👥 Group** to message everyone online. Use 😊 for emojis and 🧩 for stickers.
 
 Demo of tampering: `python server.py --tamper` makes the server modify every message. The receiver rejects it with an integrity error.
 
