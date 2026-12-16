@@ -16,6 +16,7 @@ key shared with that member, and sent as separate ciphertexts.
 import queue
 import threading
 import tkinter as tk
+from datetime import datetime
 from tkinter import messagebox, ttk
 
 import socketio
@@ -23,63 +24,138 @@ import socketio
 import crypto_utils as cu
 
 GROUP = "#group"          # special conversation id for the group chat
-GROUP_LABEL = "👥 Group (everyone online)"
+GROUP_LABEL = "Group chat"
+
+# ---------------------------------------------------------------- theme
+BG = "#0f1117"            # window background
+PANEL = "#171a23"         # sidebar / header
+PANEL_2 = "#1f2330"       # inputs, hover
+BORDER = "#2a2f3d"
+TEXT = "#e6e8ef"
+MUTED = "#8a90a2"
+ACCENT = "#4f7cff"        # my bubbles, buttons
+THEM = "#262b38"          # their bubbles
+OK = "#3ecf8e"
+DANGER = "#ff5c6c"
+CIPHER = "#5b6275"
+
+FONT = "Segoe UI"
+MONO = "Consolas"
+
+# A few colours for sender names in the group chat
+NAME_COLOURS = ["#ffb86c", "#8be9fd", "#50fa7b", "#ff79c6", "#bd93f9", "#f1fa8c"]
+
+
+def name_colour(name):
+    return NAME_COLOURS[sum(map(ord, name)) % len(NAME_COLOURS)]
+
+
+def now():
+    return datetime.now().strftime("%H:%M")
 
 
 class ChatApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Secure Chat E2E")
-        self.root.geometry("820x540")
-        self.root.minsize(640, 420)
+        self.root.geometry("980x640")
+        self.root.minsize(760, 480)
+        self.root.configure(bg=BG)
 
         self.sio = socketio.Client(reconnection=False)
         self.events = queue.Queue()      # socket thread -> Tkinter thread
         self.username = None
         self.private_key = None
+        self.server_url = ""
         self.directory = {}              # username -> public key (base64)
         self.shared_keys = {}            # username -> (public key used, AES key)
-        self.history = {}                # username -> list of (tag, text)
+        self.history = {}                # conversation -> list of entries
         self.unread = set()
-        self.peer = None                 # who we are chatting with now
+        self.peer = None                 # conversation shown now
+        self.user_names = []
+        self.bubbles = []                # bubble labels shown now (for re-wrapping)
 
         self._register_socket_handlers()
         self._build_login()
         self.root.after(100, self._process_events)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
+    # ------------------------------------------------------------ small widget helpers
+    def _entry(self, parent, var, width=30):
+        frame = tk.Frame(parent, bg=PANEL_2, highlightthickness=1,
+                         highlightbackground=BORDER, highlightcolor=ACCENT)
+        entry = tk.Entry(frame, textvariable=var, width=width, bg=PANEL_2, fg=TEXT,
+                         insertbackground=TEXT, relief="flat", font=(FONT, 11),
+                         highlightthickness=0, borderwidth=0)
+        entry.pack(fill="x", padx=10, pady=8)
+        return frame, entry
+
+    def _button(self, parent, text, command, bg=ACCENT):
+        btn = tk.Button(parent, text=text, command=command, bg=bg, fg="white",
+                        activebackground="#3a63d8", activeforeground="white",
+                        relief="flat", font=(FONT, 10, "bold"), cursor="hand2",
+                        padx=18, pady=8, borderwidth=0, highlightthickness=0)
+        return btn
+
+    def _avatar(self, parent, name, size=36, bg=PANEL):
+        c = tk.Canvas(parent, width=size, height=size, bg=bg, highlightthickness=0)
+        colour = ACCENT if name == GROUP else name_colour(name)
+        c.create_oval(1, 1, size - 1, size - 1, fill=colour, outline="")
+        letter = "#" if name == GROUP else name[:1].upper()
+        c.create_text(size / 2, size / 2, text=letter, fill="#10131a",
+                      font=(FONT, int(size / 2.6), "bold"))
+        return c
+
     # ------------------------------------------------------------ UI: login
     def _build_login(self):
-        self.login = ttk.Frame(self.root, padding=30)
-        self.login.pack(expand=True)
-        ttk.Label(self.login, text="Secure Chat (End-to-End Encrypted)",
-                  font=("Segoe UI", 16, "bold")).grid(row=0, column=0, columnspan=2, pady=(0, 20))
-        ttk.Label(self.login, text="Server address:").grid(row=1, column=0, sticky="e", pady=5)
+        self.login = tk.Frame(self.root, bg=BG)
+        self.login.pack(expand=True, fill="both")
+
+        card = tk.Frame(self.login, bg=PANEL, padx=40, pady=34,
+                        highlightthickness=1, highlightbackground=BORDER)
+        card.place(relx=0.5, rely=0.5, anchor="center")
+
+        tk.Label(card, text="🔒", bg=PANEL, fg=ACCENT, font=(FONT, 30)).pack()
+        tk.Label(card, text="Secure Chat", bg=PANEL, fg=TEXT,
+                 font=(FONT, 20, "bold")).pack(pady=(4, 0))
+        tk.Label(card, text="End-to-end encrypted  ·  X25519 + AES-256-GCM",
+                 bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(pady=(2, 22))
+
+        tk.Label(card, text="SERVER ADDRESS", bg=PANEL, fg=MUTED,
+                 font=(FONT, 8, "bold")).pack(anchor="w")
         self.server_var = tk.StringVar(value="127.0.0.1:5000")
-        ttk.Entry(self.login, textvariable=self.server_var, width=28).grid(row=1, column=1, pady=5)
-        ttk.Label(self.login, text="Your name:").grid(row=2, column=0, sticky="e", pady=5)
+        f, _ = self._entry(card, self.server_var)
+        f.pack(fill="x", pady=(4, 14))
+
+        tk.Label(card, text="YOUR NAME", bg=PANEL, fg=MUTED,
+                 font=(FONT, 8, "bold")).pack(anchor="w")
         self.name_var = tk.StringVar()
-        name_entry = ttk.Entry(self.login, textvariable=self.name_var, width=28)
-        name_entry.grid(row=2, column=1, pady=5)
+        f, name_entry = self._entry(card, self.name_var)
+        f.pack(fill="x", pady=(4, 20))
         name_entry.focus()
         name_entry.bind("<Return>", lambda e: self._connect())
-        self.connect_btn = ttk.Button(self.login, text="Connect", command=self._connect)
-        self.connect_btn.grid(row=3, column=0, columnspan=2, pady=15)
-        self.login_status = ttk.Label(self.login, text="", foreground="red")
-        self.login_status.grid(row=4, column=0, columnspan=2)
+
+        self.connect_btn = self._button(card, "Connect", self._connect)
+        self.connect_btn.pack(fill="x")
+        self.login_status = tk.Label(card, text="", bg=PANEL, fg=DANGER,
+                                     font=(FONT, 9), wraplength=300)
+        self.login_status.pack(pady=(12, 0))
+        tk.Label(card, text="Your private key never leaves this computer.",
+                 bg=PANEL, fg=MUTED, font=(FONT, 8)).pack(pady=(6, 0))
 
     def _connect(self):
         name = self.name_var.get().strip()
         server = self.server_var.get().strip()
         if not name or not name.isalnum():
-            self.login_status.config(text="Use a name with letters and digits only.")
+            self.login_status.config(text="Use a name with letters and digits only.", fg=DANGER)
             return
         self.username = name
         # Private key is created (or loaded) locally and never sent anywhere.
         self.private_key = cu.load_or_create_private_key(name)
-        self.connect_btn.config(state="disabled")
-        self.login_status.config(text="Connecting...", foreground="gray")
+        self.connect_btn.config(state="disabled", text="Connecting...")
+        self.login_status.config(text="")
         url = server if server.startswith("http") else f"http://{server}"
+        self.server_url = server
 
         def worker():
             try:
@@ -98,53 +174,150 @@ class ChatApp:
         my_fp = cu.fingerprint(cu.public_key_to_b64(self.private_key))
         self.root.title(f"Secure Chat E2E - {self.username}")
 
-        top = ttk.Frame(self.root, padding=(10, 8))
-        top.pack(fill="x")
-        ttk.Label(top, text=f"Logged in as {self.username}",
-                  font=("Segoe UI", 11, "bold")).pack(side="left")
-        ttk.Label(top, text=f"   Your fingerprint: {my_fp}",
-                  font=("Consolas", 9)).pack(side="left")
+        main = tk.Frame(self.root, bg=BG)
+        main.pack(fill="both", expand=True)
 
-        body = ttk.Frame(self.root, padding=(10, 0, 10, 10))
-        body.pack(fill="both", expand=True)
+        # ---- sidebar
+        side = tk.Frame(main, bg=PANEL, width=260)
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
 
-        left = ttk.Frame(body)
-        left.pack(side="left", fill="y")
-        ttk.Label(left, text="Online users").pack(anchor="w")
-        self.user_list = tk.Listbox(left, width=22, exportselection=False,
-                                    font=("Segoe UI", 10))
-        self.user_list.pack(fill="y", expand=True, pady=(2, 0))
+        me = tk.Frame(side, bg=PANEL, padx=14, pady=14)
+        me.pack(fill="x")
+        self._avatar(me, self.username, 40).pack(side="left")
+        info = tk.Frame(me, bg=PANEL, padx=10)
+        info.pack(side="left", fill="x")
+        tk.Label(info, text=self.username, bg=PANEL, fg=TEXT,
+                 font=(FONT, 12, "bold")).pack(anchor="w")
+        tk.Label(info, text="● online", bg=PANEL, fg=OK, font=(FONT, 8)).pack(anchor="w")
+
+        tk.Label(side, text="YOUR FINGERPRINT", bg=PANEL, fg=MUTED,
+                 font=(FONT, 7, "bold"), padx=14).pack(anchor="w")
+        tk.Label(side, text=my_fp, bg=PANEL, fg=TEXT, font=(MONO, 8),
+                 padx=14, wraplength=230, justify="left").pack(anchor="w", pady=(2, 12))
+        tk.Frame(side, bg=BORDER, height=1).pack(fill="x")
+
+        self.chats_label = tk.Label(side, text="CHATS", bg=PANEL, fg=MUTED,
+                                    font=(FONT, 8, "bold"), padx=14, pady=10)
+        self.chats_label.pack(anchor="w")
+        self.user_list = tk.Listbox(
+            side, bg=PANEL, fg=TEXT, font=(FONT, 11), borderwidth=0,
+            highlightthickness=0, selectbackground=PANEL_2, selectforeground=TEXT,
+            activestyle="none", exportselection=False)
+        self.user_list.pack(fill="both", expand=True, padx=8)
         self.user_list.bind("<<ListboxSelect>>", self._on_select_user)
 
-        right = ttk.Frame(body)
-        right.pack(side="left", fill="both", expand=True, padx=(10, 0))
-        self.peer_label = ttk.Label(right, text="Select a user to start chatting",
-                                    font=("Segoe UI", 11, "bold"))
+        # ---- conversation area
+        conv = tk.Frame(main, bg=BG)
+        conv.pack(side="left", fill="both", expand=True)
+
+        header = tk.Frame(conv, bg=PANEL, padx=16, pady=10)
+        header.pack(fill="x")
+        self.header_avatar = tk.Frame(header, bg=PANEL)
+        self.header_avatar.pack(side="left")
+        titles = tk.Frame(header, bg=PANEL, padx=10)
+        titles.pack(side="left", fill="x", expand=True)
+        self.peer_label = tk.Label(titles, text="Select a chat", bg=PANEL, fg=TEXT,
+                                   font=(FONT, 13, "bold"))
         self.peer_label.pack(anchor="w")
-        self.peer_fp_label = ttk.Label(right, text="", font=("Consolas", 9))
+        self.peer_fp_label = tk.Label(titles, text="Pick someone on the left to start",
+                                      bg=PANEL, fg=MUTED, font=(MONO, 8))
         self.peer_fp_label.pack(anchor="w")
 
-        self.chat = tk.Text(right, state="disabled", wrap="word",
-                            font=("Segoe UI", 10), padx=8, pady=8)
-        self.chat.pack(fill="both", expand=True, pady=5)
-        self.chat.tag_config("me", foreground="#0b5394")
-        self.chat.tag_config("them", foreground="#274e13")
-        self.chat.tag_config("cipher", foreground="#999999", font=("Consolas", 8))
-        self.chat.tag_config("error", foreground="#cc0000", font=("Segoe UI", 10, "bold"))
-        self.chat.tag_config("info", foreground="#666666", font=("Segoe UI", 9, "italic"))
-
-        bottom = ttk.Frame(right)
-        bottom.pack(fill="x")
-        self.msg_var = tk.StringVar()
-        self.msg_entry = ttk.Entry(bottom, textvariable=self.msg_var)
-        self.msg_entry.pack(side="left", fill="x", expand=True)
-        self.msg_entry.bind("<Return>", lambda e: self._send())
-        ttk.Button(bottom, text="Send", command=self._send).pack(side="left", padx=(5, 0))
-
         self.show_cipher = tk.BooleanVar(value=True)
-        ttk.Checkbutton(right, text="Show encrypted data (what the server sees)",
-                        variable=self.show_cipher,
-                        command=self._redraw_chat).pack(anchor="w", pady=(5, 0))
+        tk.Checkbutton(header, text="Show ciphertext", variable=self.show_cipher,
+                       command=self._redraw_chat, bg=PANEL, fg=MUTED,
+                       activebackground=PANEL, activeforeground=TEXT,
+                       selectcolor=PANEL_2, font=(FONT, 9), borderwidth=0,
+                       highlightthickness=0, cursor="hand2").pack(side="right")
+        tk.Frame(conv, bg=BORDER, height=1).pack(fill="x")
+
+        # status bar (bottom), input bar, then the chat fills the rest
+        self.status = tk.Label(conv, bg=BG, fg=OK, font=(FONT, 8), anchor="w", padx=16,
+                               text=f"🔒 End-to-end encrypted  ·  connected to {self.server_url}")
+        self.status.pack(side="bottom", fill="x", pady=(0, 6))
+
+        bar = tk.Frame(conv, bg=BG, padx=16, pady=10)
+        bar.pack(side="bottom", fill="x")
+        self.msg_var = tk.StringVar()
+        f, self.msg_entry = self._entry(bar, self.msg_var)
+        f.pack(side="left", fill="x", expand=True)
+        self.msg_entry.bind("<Return>", lambda e: self._send())
+        self._button(bar, "Send ➤", self._send).pack(side="left", padx=(10, 0), fill="y")
+
+        holder = tk.Frame(conv, bg=BG)
+        holder.pack(fill="both", expand=True)
+        scroll = ttk.Scrollbar(holder, orient="vertical")
+        scroll.pack(side="right", fill="y")
+        self.chat = tk.Text(holder, state="disabled", wrap="word", bg=BG, fg=TEXT,
+                            font=(FONT, 11), padx=16, pady=12, relief="flat",
+                            borderwidth=0, highlightthickness=0, cursor="arrow",
+                            yscrollcommand=scroll.set)
+        self.chat.pack(side="left", fill="both", expand=True)
+        scroll.config(command=self.chat.yview)
+        self.chat.bind("<Configure>", self._rewrap)
+        # Scroll the chat with the mouse wheel wherever the pointer is.
+        self.root.bind_all("<MouseWheel>",
+                           lambda e: self.chat.yview_scroll(int(-e.delta / 120), "units"))
+        self.root.bind_all("<Button-4>", lambda e: self.chat.yview_scroll(-2, "units"))
+        self.root.bind_all("<Button-5>", lambda e: self.chat.yview_scroll(2, "units"))
+        self._setup_tags()
+        self._show_placeholder()
+
+    def _setup_tags(self):
+        c = self.chat
+        wide = 220   # empty space on the opposite side of a bubble
+        c.tag_config("right", justify="right", rmargin=4, spacing3=2)
+        c.tag_config("left", justify="left", lmargin1=4, spacing3=2)
+        c.tag_config("me_meta", foreground=MUTED, justify="right", font=(FONT, 8),
+                     rmargin=4, spacing1=8)
+        c.tag_config("them_meta", foreground=MUTED, justify="left", font=(FONT, 8),
+                     lmargin1=4, spacing1=8)
+        c.tag_config("cipher_me", foreground=CIPHER, font=(MONO, 7), justify="right",
+                     lmargin1=wide, lmargin2=wide, rmargin=4)
+        c.tag_config("cipher_them", foreground=CIPHER, font=(MONO, 7), justify="left",
+                     lmargin1=4, lmargin2=4, rmargin=wide)
+        c.tag_config("error", foreground=DANGER, justify="center", font=(FONT, 9, "bold"),
+                     spacing1=8, spacing3=4)
+        c.tag_config("info", foreground=MUTED, justify="center", font=(FONT, 9, "italic"),
+                     spacing1=8, spacing3=4)
+        c.tag_config("placeholder", foreground=MUTED, justify="center", font=(FONT, 11),
+                     spacing1=180)
+
+    def _clear_chat(self):
+        for b in self.bubbles:
+            b.destroy()
+        self.bubbles = []
+        self.chat.config(state="normal")
+        self.chat.delete("1.0", "end")
+        self.chat.config(state="disabled")
+
+    def _bubble_width(self):
+        return max(200, int(self.chat.winfo_width() * 0.6))
+
+    def _rewrap(self, _event=None):
+        w = self._bubble_width()
+        for b in self.bubbles:
+            b.config(wraplength=w)
+
+    def _bubble(self, text, mine):
+        """A rounded-looking message bubble: a Label embedded in the Text widget."""
+        lbl = tk.Label(self.chat, text=text, bg=ACCENT if mine else THEM,
+                       fg="white" if mine else TEXT, font=(FONT, 11),
+                       padx=12, pady=7, justify="left", wraplength=self._bubble_width())
+        self.bubbles.append(lbl)
+        self.chat.window_create("end", window=lbl)
+        self.chat.insert("end", "\n", "right" if mine else "left")
+        # the window itself also needs the alignment tag
+        self.chat.tag_add("right" if mine else "left", "end-3c", "end-1c")
+
+    def _show_placeholder(self):
+        self._clear_chat()
+        self.chat.config(state="normal")
+        self.chat.insert("end", "🔒\nMessages are end-to-end encrypted.\n"
+                                "Only you and the people you talk to can read them.",
+                         "placeholder")
+        self.chat.config(state="disabled")
 
     # ------------------------------------------------------------ crypto glue
     def _key_for(self, peer):
@@ -157,7 +330,7 @@ class ChatApp:
         if cached and cached[0] == pub:
             return cached[1]
         if cached:
-            self._add(peer, "error", f"WARNING: {peer}'s public key has CHANGED. "
+            self._add(peer, "error", f"⚠ {peer}'s public key has CHANGED. "
                                      "Verify their fingerprint before trusting them.")
         key = cu.derive_shared_key(self.private_key, pub, self.username, peer)
         self.shared_keys[peer] = (pub, key)
@@ -176,8 +349,8 @@ class ChatApp:
             return
         box = cu.encrypt_message(key, text, self.username, self.peer)
         self.sio.emit("message", {"to": self.peer, **box})
-        self._add(self.peer, "me", f"You: {text}")
-        self._add(self.peer, "cipher", f"   sent ciphertext: {box['ciphertext']}")
+        self._add(self.peer, "me", text)
+        self._add(self.peer, "cipher_me", f"🔒 {box['ciphertext']}")
         self.msg_var.set("")
 
     def _send_group(self, text):
@@ -185,13 +358,13 @@ class ChatApp:
         if not members:
             messagebox.showinfo("Group", "Nobody else is online yet.")
             return
-        self._add(GROUP, "me", f"You: {text}")
+        self._add(GROUP, "me", text)
         # Client-side fan-out: one separately encrypted copy per member.
         for member in sorted(members):
             key = self._key_for(member)
             box = cu.encrypt_message(key, text, self.username, member, group=True)
             self.sio.emit("message", {"to": member, "group": True, **box})
-            self._add(GROUP, "cipher", f"   copy for {member}: {box['ciphertext']}")
+            self._add(GROUP, "cipher_me", f"🔒 for {member}: {box['ciphertext']}")
         self.msg_var.set("")
 
     def _receive(self, data):
@@ -200,7 +373,6 @@ class ChatApp:
             return
         sender = data["from"]
         self.history.setdefault(sender, [])
-        self._add(sender, "cipher", f"   received ciphertext: {data['ciphertext']}")
         key = self._key_for(sender)
         if key is None:
             self._add(sender, "error", "Cannot decrypt: no public key for sender.")
@@ -208,16 +380,16 @@ class ChatApp:
         try:
             text = cu.decrypt_message(key, data["nonce"], data["ciphertext"],
                                       sender, self.username)
-            self._add(sender, "them", f"{sender}: {text}")
+            self._add(sender, "them", text, sender)
         except ValueError as e:
-            self._add(sender, "error", f"REJECTED message from {sender}: {e}")
+            self._add(sender, "error", f"⛔ REJECTED message from {sender}: {e}")
+        self._add(sender, "cipher_them", f"🔒 {data['ciphertext']}")
         if sender != self.peer:
             self.unread.add(sender)
             self._refresh_user_list()
 
     def _receive_group(self, data):
         sender = data["from"]
-        self._add(GROUP, "cipher", f"   received ciphertext from {sender}: {data['ciphertext']}")
         key = self._key_for(sender)
         if key is None:
             self._add(GROUP, "error", "Cannot decrypt: no public key for sender.")
@@ -225,42 +397,74 @@ class ChatApp:
         try:
             text = cu.decrypt_message(key, data["nonce"], data["ciphertext"],
                                       sender, self.username, group=True)
-            self._add(GROUP, "them", f"{sender}: {text}")
+            self._add(GROUP, "them", text, sender)
         except ValueError as e:
-            self._add(GROUP, "error", f"REJECTED group message from {sender}: {e}")
+            self._add(GROUP, "error", f"⛔ REJECTED group message from {sender}: {e}")
+        self._add(GROUP, "cipher_them", f"🔒 {data['ciphertext']}")
         if self.peer != GROUP:
             self.unread.add(GROUP)
             self._refresh_user_list()
 
     # ------------------------------------------------------------ chat display
-    def _add(self, peer, tag, text):
-        self.history.setdefault(peer, []).append((tag, text))
-        if peer == self.peer:
-            self._write_line(tag, text)
+    def _add(self, conv, kind, text, sender=None):
+        """Store an entry in a conversation's history and show it if open.
+        kind: me | them | cipher_me | cipher_them | error | info"""
+        entry = {"kind": kind, "text": text, "sender": sender, "time": now()}
+        self.history.setdefault(conv, []).append(entry)
+        if conv == self.peer:
+            self._write_entry(entry)
 
-    def _write_line(self, tag, text):
-        if tag == "cipher" and not self.show_cipher.get():
+    def _write_entry(self, e):
+        kind = e["kind"]
+        if kind.startswith("cipher") and not self.show_cipher.get():
             return
-        self.chat.config(state="normal")
-        self.chat.insert("end", text + "\n", tag)
-        self.chat.config(state="disabled")
-        self.chat.see("end")
+        c = self.chat
+        c.config(state="normal")
+        if kind == "me":
+            c.insert("end", f"You · {e['time']}\n", "me_meta")
+            self._bubble(e["text"], mine=True)
+        elif kind == "them":
+            tag = f"name_{e['sender']}"
+            c.tag_config(tag, foreground=name_colour(e["sender"]), font=(FONT, 8, "bold"))
+            c.insert("end", f"{e['sender']}", ("them_meta", tag))
+            c.insert("end", f" · {e['time']}\n", "them_meta")
+            self._bubble(e["text"], mine=False)
+        else:
+            c.insert("end", e["text"] + "\n", kind)
+        c.config(state="disabled")
+        c.see("end")
 
     def _redraw_chat(self):
-        self.chat.config(state="normal")
-        self.chat.delete("1.0", "end")
-        self.chat.config(state="disabled")
-        for tag, text in self.history.get(self.peer, []):
-            self._write_line(tag, text)
+        if self.peer is None:
+            return
+        self._clear_chat()
+        for e in self.history.get(self.peer, []):
+            self._write_entry(e)
 
     def _refresh_user_list(self):
-        self.user_names = [GROUP] + sorted(n for n in self.directory if n != self.username)
+        others = sorted(n for n in self.directory if n != self.username)
+        self.user_names = [GROUP] + others
+        self.chats_label.config(text=f"CHATS  ·  {len(others)} online")
         self.user_list.delete(0, "end")
         for i, name in enumerate(self.user_names):
-            label = GROUP_LABEL if name == GROUP else name
-            self.user_list.insert("end", ("● " if name in self.unread else "   ") + label)
+            label = f"👥  {GROUP_LABEL}" if name == GROUP else f"●  {name}"
+            if name in self.unread:
+                label += "   • new"
+            self.user_list.insert("end", "  " + label)
+            if name == GROUP:
+                self.user_list.itemconfig(i, fg=TEXT)
+            else:
+                self.user_list.itemconfig(i, fg=TEXT, selectforeground=TEXT)
+            if name in self.unread:
+                self.user_list.itemconfig(i, fg=ACCENT)
             if name == self.peer:
                 self.user_list.selection_set(i)
+        if self.peer == GROUP:
+            self._update_group_header()
+
+    def _update_group_header(self):
+        n = len(self.user_names)   # everyone online, including you
+        self.peer_label.config(text=f"{GROUP_LABEL}  ·  {n} member{'s' if n != 1 else ''}")
 
     def _on_select_user(self, _event):
         sel = self.user_list.curselection()
@@ -269,14 +473,17 @@ class ChatApp:
         self.peer = self.user_names[sel[0]]
         self.unread.discard(self.peer)
         self._refresh_user_list()
+        for w in self.header_avatar.winfo_children():
+            w.destroy()
+        self._avatar(self.header_avatar, self.peer, 38).pack()
         if self.peer == GROUP:
-            self.peer_label.config(text="Group chat  (end-to-end encrypted)")
+            self._update_group_header()
             self.peer_fp_label.config(
-                text="Each message is encrypted separately for every member.")
+                text="Each message is encrypted separately for every member")
         else:
-            self.peer_label.config(text=f"Chat with {self.peer}  (end-to-end encrypted)")
+            self.peer_label.config(text=self.peer)
             self.peer_fp_label.config(
-                text=f"{self.peer}'s fingerprint: {cu.fingerprint(self.directory[self.peer])}")
+                text=f"Fingerprint: {cu.fingerprint(self.directory[self.peer])}")
         self._redraw_chat()
         self.msg_entry.focus()
 
@@ -294,8 +501,8 @@ class ChatApp:
         while not self.events.empty():
             kind, data = self.events.get()
             if kind == "connect_failed":
-                self.connect_btn.config(state="normal")
-                self.login_status.config(text=f"Could not connect: {data}", foreground="red")
+                self.connect_btn.config(state="normal", text="Connect")
+                self.login_status.config(text=f"Could not connect: {data}", fg=DANGER)
             elif kind == "registered":
                 self._build_chat()
             elif kind == "user_list":
@@ -303,18 +510,20 @@ class ChatApp:
                 if hasattr(self, "user_list"):
                     self._refresh_user_list()
                     if self.peer and self.peer != GROUP and self.peer not in self.directory:
-                        self._add(self.peer, "info", f"{self.peer} went offline.")
+                        self._add(self.peer, "info", f"{self.peer} went offline")
             elif kind == "message":
                 self._receive(data)
             elif kind == "error":
                 if hasattr(self, "login") and self.login.winfo_exists():
-                    self.connect_btn.config(state="normal")
-                    self.login_status.config(text=data["message"], foreground="red")
+                    self.connect_btn.config(state="normal", text="Connect")
+                    self.login_status.config(text=data["message"], fg=DANGER)
                     self.sio.disconnect()
                 else:
                     messagebox.showerror("Server", data["message"])
             elif kind == "disconnected" and hasattr(self, "chat"):
-                self._add(self.peer, "error", "Disconnected from server.")
+                self.status.config(text="⛔ Disconnected from server", fg=DANGER)
+                if self.peer:
+                    self._add(self.peer, "error", "Disconnected from server")
         self.root.after(100, self._process_events)
 
     def _on_close(self):
